@@ -6,6 +6,7 @@ import mujoco.viewer
 import imageio
 import torch
 import torch.nn as nn
+from scipy.signal import butter, filtfilt
 
 # ----------------------------------------------------------------------
 # CONFIGURAZIONE
@@ -30,6 +31,29 @@ SAVE_VIDEO = True                       # salva un mp4 per ogni modalita'
 VIDEO_PATH = "../Datasets/velocity_tracking_{}.mp4"   # _True.mp4 / _False.mp4
 VIDEO_FPS = 50
 VIDEO_SIZE = (640, 480)                 # (larghezza, altezza)
+
+# Marcatori di inizio/fine traiettoria
+MARKER_RADIUS = 0.03                    # m
+COLOR_START = (0.0, 0.8, 0.0, 1.0)      # verde
+COLOR_END = (1.0, 0.0, 0.0, 1.0)        # rosso
+EE_SITE = "attachment_site"             # sito dell'end-effector nel modello
+
+# Pose RoboDK (matrici 4x4, traslazione in mm) dei due punti da marcare
+ROBODK_POSE_START = np.array([          # punto verde
+    [-0.111198,  0.983779,  0.140761,  485.528654],
+    [ 0.992533,  0.117081, -0.034200, -320.077660],
+    [-0.050126,  0.135907, -0.989453,  136.696368],
+    [ 0.0,       0.0,       0.0,         1.0],
+])
+ROBODK_POSE_END = np.array([            # punto rosso
+    [-0.968884,  0.226809,  0.099102,  353.756667],
+    [ 0.236578,  0.966306,  0.101404,  451.222409],
+    [-0.072763,  0.121694, -0.989897,  327.690917],
+    [ 0.0,       0.0,       0.0,         1.0],
+])
+# Posa della base del robot RoboDK nel mondo MuJoCo (identita' = stesso riferimento).
+ROBODK_BASE_POS = np.zeros(3)           # m
+ROBODK_BASE_ROT = np.eye(3)
 
 # ----------------------------------------------------------------------
 # PARAMETRI CONTROLLO / ATTRITO
@@ -110,6 +134,7 @@ model.opt.timestep = SIM_DT
 joint_ids = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"joint{i}") for i in range(1, N_JOINTS + 1)]
 actuator_ids = np.array([mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"actuator{i}")
                          for i in range(1, N_JOINTS + 1)])
+site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, EE_SITE)
 qpos_adr = np.array([model.jnt_qposadr[j] for j in joint_ids])
 qvel_adr = np.array([model.jnt_dofadr[j] for j in joint_ids])
 
@@ -127,8 +152,13 @@ mujoco.mj_setConst(model, data)
 # ----------------------------------------------------------------------
 # VELOCITA' DEI GIUNTI DAL DATASET (posizioni in gradi -> rad/s)
 # ----------------------------------------------------------------------
+fs = 1.0 / DT_RDK
+fc = 5.0                                   # Hz, da tarare
+b, a = butter(N=2, Wn=fc / (fs / 2), btype="low")
 q = np.deg2rad(np.loadtxt(ROBODK_CSV, delimiter=",")[:, :N_JOINTS])
 qd = np.gradient(q, DT_RDK, axis=0)
+
+qd = filtfilt(b, a, qd, axis=0)
 
 t_rdk = np.arange(len(q)) * DT_RDK
 t_sim = np.arange(int(t_rdk[-1] / SIM_DT)) * SIM_DT
@@ -136,6 +166,57 @@ qd_ref = np.column_stack([np.interp(t_sim, t_rdk, qd[:, j]) for j in range(N_JOI
 Q_START = q[0].copy()
 n_steps = len(qd_ref)
 print(f"Riferimento: {n_steps * SIM_DT:.2f} s, v_max = {np.abs(qd_ref).max():.2f} rad/s")
+
+# ----------------------------------------------------------------------
+# PUNTI DI INIZIO E FINE: POSE ROBODK -> COORDINATE MUJOCO
+# ----------------------------------------------------------------------
+def robodk_to_world(pose):
+    p = np.asarray(pose, dtype=float)[:3, 3] / 1000.0        # mm -> m
+    return ROBODK_BASE_ROT @ p + ROBODK_BASE_POS
+
+P_START = robodk_to_world(ROBODK_POSE_START)
+P_END = robodk_to_world(ROBODK_POSE_END)
+print(f"Punto verde (RoboDK -> MuJoCo): {np.round(P_START, 4)} m")
+print(f"Punto rosso (RoboDK -> MuJoCo): {np.round(P_END, 4)} m")
+
+# Cinematica diretta di tutta la traiettoria del CSV (posizione del sito dell'end-effector)
+def ee_positions(q_all):
+    d = mujoco.MjData(model)                # dati separati: non tocca la simulazione
+    path = np.empty((len(q_all), 3))
+    for k, q_k in enumerate(q_all):
+        d.qpos[qpos_adr] = q_k
+        mujoco.mj_forward(model, d)
+        path[k] = d.site_xpos[site_id]
+    return path
+
+ee_path = ee_positions(q)
+k_low = int(np.argmin(ee_path[:, 2]))       # campione in cui l'end-effector e' piu' basso
+P_LOWEST = ee_path[k_low]
+
+# Alzo (o abbasso) in Z il punto verde fino alla quota del punto piu' basso,
+# e traslo il punto rosso dello stesso valore per mantenere la distanza tra i due.
+DZ = P_LOWEST[2] - P_START[2]
+P_START[2] += DZ
+P_END[2] += DZ
+print(f"Punto piu' basso dell'end-effector nel CSV: riga {k_low}, {np.round(P_LOWEST, 4)} m")
+print(f"Spostamento in Z applicato a entrambi i punti: {DZ * 1000:+.1f} mm")
+print(f"Punto verde finale: {np.round(P_START, 4)} m | punto rosso finale: {np.round(P_END, 4)} m")
+print(f"Distanza in XY tra punto verde e punto piu' basso: {np.linalg.norm(P_LOWEST[:2] - P_START[:2]) * 1000:.1f} mm")
+
+def add_markers(scene):
+    """Aggiunge una sfera verde (inizio) e una rossa (fine) alla scena di rendering."""
+    for pos, rgba in ((P_START, COLOR_START), (P_END, COLOR_END)):
+        if scene.ngeom >= scene.maxgeom:
+            return
+        mujoco.mjv_initGeom(
+            scene.geoms[scene.ngeom],
+            mujoco.mjtGeom.mjGEOM_SPHERE,
+            np.array([MARKER_RADIUS, 0.0, 0.0]),
+            np.asarray(pos, dtype=np.float64),
+            np.eye(3).flatten(),
+            np.asarray(rgba, dtype=np.float32),
+        )
+        scene.ngeom += 1
 
 # ----------------------------------------------------------------------
 # COLONNE DEL LOG (l'ordine serve a predict_last)
@@ -263,6 +344,7 @@ if SAVE_VIDEO:
         for k in range(0, len(q_replay), STRIDE):
             set_pose(q_replay[k])
             renderer.update_scene(data_vis, camera=cam)
+            add_markers(renderer.scene)             # punto verde e punto rosso
             frames.append(renderer.render())
         path = VIDEO_PATH.format(use_tcn)
         imageio.mimsave(path, frames, fps=VIDEO_FPS)
@@ -274,6 +356,7 @@ if SHOW_VIEWER:
         print(f"Replay nel viewer: retroazione attrito = {use_tcn} (chiudi la finestra per passare al successivo)")
         with mujoco.viewer.launch_passive(model, data_vis) as v:
             apply_camera(v.cam)
+            add_markers(v.user_scn)                 # punto verde e punto rosso
             for k in range(0, len(q_replay), STRIDE):
                 if not v.is_running():
                     break

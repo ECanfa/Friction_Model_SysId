@@ -118,7 +118,7 @@ for ax in axes[num_traj:]:
 
 fig.supxlabel("Tempo [s]", fontsize=12, fontweight="bold")
 fig.supylabel("Coppia di attrito [Nm]", fontsize=12, fontweight="bold")
-fig.suptitle(f"{DATASET_NAME}: coppia di attrito effettiva vs coppia di attrito predetta per il giunto {giunto+1}", fontsize=12, fontweight="bold")
+fig.suptitle(f"{DATASET_NAME}: coppia di attrito effettiva vs coppia di attrito stimata per il giunto {giunto+1}", fontsize=12, fontweight="bold")
 
 plt.tight_layout()
 plt.show()

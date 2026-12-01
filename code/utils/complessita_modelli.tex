@@ -1,0 +1,18 @@
+\begin{table}[htbp]
+\centering
+\caption{Complessita' e costo computazionale dei modelli (per giunto). Tempi misurati su CPU, un campione per volta.}
+\label{tab:complessita}
+\begin{tabular}{lccc}
+\toprule
+ & LSTM & TCN (streaming) & TCN (finestra) \\
+\midrule
+Parametri & 1297 & 16105 & 16105 \\
+Memoria pesi, float32 [KiB] & 5,1 & 62,9 & 62,9 \\
+Memoria pesi, int8 [KiB] & 1,3 & 15,7 & 15,7 \\
+RAM stato/attivazioni [KiB] & 0,4 & 193,8 & 382,7 \\
+MAC per campione & 1168 & 16008 & 20316552 \\
+Tempo mediano PC [$\mu$s] & 87,1 & 146,6 & 1025,2 \\
+Tempo p99 PC [$\mu$s] & 110,4 & 183,3 & 1090,6 \\
+\bottomrule
+\end{tabular}
+\end{table}
